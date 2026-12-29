@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Quarry main orchestrator.
+# Usage: bin/quarry [--stage STAGE] [--run-id ID] [--no-lock] [--keep-alive SEC] [--dry-run]
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+QUARRY_ROOT="${QUARRY_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+export QUARRY_ROOT
+
+# shellcheck source=../lib/bash/common.sh
+source "$QUARRY_ROOT/lib/bash/common.sh"
+# shellcheck source=../lib/bash/locking.sh
+source "$QUARRY_ROOT/lib/bash/locking.sh"
+# shellcheck source=../lib/bash/manifest.sh
+source "$QUARRY_ROOT/lib/bash/manifest.sh"
+
+q_require_cmd bash python3 awk sha256sum flock date find
+q_load_env
+q_ensure_dirs
+
+PYTHON="${QUARRY_PYTHON:-python3}"
+export PYTHONPATH="$QUARRY_ROOT/python:${PYTHONPATH:-}"
+
+STAGE="all"
+RUN_ID=""
+NO_LOCK=0
+DRY_RUN=0
+KEEP_ALIVE=300
+CHILD_PIDS=()
+
+usage() {
+    cat <<EOF
+Quarry ${QUARRY_VERSION} - batch telemetry ingestion orchestrator
+
+Usage: bin/quarry [options]
+
+  --stage STAGE       generate | ingest | rollup | digest | verify | cleanup | all
+  --run-id ID         explicit run identifier (defaults to UTC timestamp)
+  --no-lock           skip the exclusive run lock (unsafe with daemon)
+  --keep-alive SEC    Ollama-style idle hint recorded in the run ledger
+  --dry-run           print the planned stage sequence and exit
+  -h, --help          show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --stage)     STAGE="${2:?--stage requires a value}"; shift 2 ;;
+        --run-id)    RUN_ID="${2:?--run-id requires a value}"; shift 2 ;;
+        --no-lock)   NO_LOCK=1; shift ;;
+        --keep-alive) KEEP_ALIVE="${2:?--keep-alive requires a value}"; shift 2 ;;
+        --dry-run)   DRY_RUN=1; shift ;;
+        -h|--help)   usage; exit 0 ;;
+        *)           q_die "unknown argument: $1" ;;
+    esac
+done
+
+if [[ -z "$RUN_ID" ]]; then
+    if [[ -f "$(q_state_file last_run)" && "$STAGE" != "generate" && "$STAGE" != "all" ]]; then
+        RUN_ID="$(cat "$(q_state_file last_run)")"
+    else
+        RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    fi
+fi
+
+STAGES=(generate ingest rollup digest verify)
+if [[ "$STAGE" == "all" ]]; then
+    selected=("${STAGES[@]}")
+elif [[ "$STAGE" == "cleanup" ]]; then
+    selected=()
+else
+    selected=("$STAGE")
+fi
+
+if (( DRY_RUN )); then
+    q_info "dry-run: run_id=$RUN_ID stages=${selected[*]:-<none>}"
+    q_info "data=$(q_run_dir "$RUN_ID") db=$(q_state_file "$QUARRY_DB_NAME")"
+    exit 0
+fi
+
+cleanup() {
+    local rc=$?
+    q_debug "cleanup invoked rc=$rc"
+    for pid in "${CHILD_PIDS[@]:-}"; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    q_release_lock
+    if (( rc == 0 )); then
+        printf '%s\n' "$RUN_ID" > "$(q_state_file last_run)"
+        q_write_stage_receipt "$RUN_ID" "orchestrator" "ok" "keep_alive=${KEEP_ALIVE}"
+    else
+        q_write_stage_receipt "$RUN_ID" "orchestrator" "failed" "exit=${rc}"
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'q_warn "interrupt received"; exit 130' INT
+trap 'q_warn "terminate received"; exit 143' TERM
+
+if (( ! NO_LOCK )); then
+    q_acquire_lock || q_die "could not acquire run lock; aborting"
+fi
+
+q_info "starting run_id=$RUN_ID stage=${STAGE} parallel=${QUARRY_PARALLEL}"
+
+for stage in "${selected[@]}"; do
+    case "$stage" in
+        generate)
+            bash "$QUARRY_ROOT/bin/generate_fixtures.sh" --run-id "$RUN_ID" || exit $?
+            ;;
+        ingest)
+            bash "$QUARRY_ROOT/bin/ingest.sh" --run-id "$RUN_ID" || exit $?
+            ;;
+        rollup)
+            bash "$QUARRY_ROOT/bin/rollup.sh" --run-id "$RUN_ID" --stage rollup || exit $?
+            ;;
+        digest)
+            bash "$QUARRY_ROOT/bin/rollup.sh" --run-id "$RUN_ID" --stage digest || exit $?
+            ;;
+        verify)
+            "$PYTHON" -m quarry.cli verify \
+                --run-id "$RUN_ID" \
+                --db "$(q_state_file "$QUARRY_DB_NAME")" \
+                --manifest "$(q_manifest_path "$RUN_ID")" \
+                --receipt-dir "$(q_receipt_dir "$RUN_ID")" || exit $?
+            q_write_stage_receipt "$RUN_ID" "verify" "ok"
+            ;;
+        *)
+            q_die "unhandled stage: $stage"
+            ;;
+    esac
+done
+
+if (( ${#selected[@]} == 0 )); then
+    bash "$QUARRY_ROOT/bin/cleanup.sh" --run-id "$RUN_ID" || exit $?
+fi
+
+q_info "completed run_id=$RUN_ID"
