@@ -1,0 +1,30 @@
+# Quarry digest — {{RUN_ID}}
+
+Generated at {{GENERATED_AT}} from run started {{STARTED_AT}} (finished {{FINISHED_AT}}).
+
+## Summary
+
+| Metric | Value |
+| --- | --- |
+| Accepted events | {{TOTAL_EVENTS}} |
+| Rejected records | {{REJECTED_EVENTS}} |
+| Rollup windows | {{WINDOW_COUNT}} |
+| Anomalous windows | {{ANOMALY_COUNT}} |
+| Peak anomaly score | {{PEAK_SCORE}} |
+| Digest signature | `{{DIGEST_HASH}}` |
+
+## Windowed rollups
+
+| Window start | Events | Errors | p95 latency (ms) | Anomaly z |
+| --- | ---: | ---: | ---: | ---: |
+{{ROLLUP_TABLE}}
+
+## Top anomalies
+
+{{ANOMALY_LIST}}
+
+## Reject breakdown
+
+{{REJECT_LIST}}
+
+{{FOOTER}}
