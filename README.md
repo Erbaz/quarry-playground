@@ -136,6 +136,16 @@ quoting or `=` inside values.
 See [`docs/TASKS.md`](docs/TASKS.md) for concrete exercises — fixing shard races,
 timezone handling, retry semantics, lock cleanup, template escaping, and plugin loading.
 
+## Evaluating local models on this repo
+
+`main` is the clean baseline. To benchmark a local model, work in a branch named
+`playground/<model-name>-<specs>` and run `scripts/local/submit-playground.ps1` (or the
+`.sh` equivalent). A GitHub Actions workflow verifies a signed attestation, computes
+static diff/syntax metrics, renders `docs/EVAL_REPORT_TEMPLATE.md` onto a new
+`eval/<model-name>-<specs>` branch, and opens a PR to `main` with the report.
+
+Full setup and protocol: [`docs/EVALUATION.md`](docs/EVALUATION.md).
+
 ## Disclaimer
 
 This is a synthetic playground. It performs file generation, SQLite writes and subprocess

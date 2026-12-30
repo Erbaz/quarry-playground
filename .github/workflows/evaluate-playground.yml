@@ -1,0 +1,205 @@
+name: Evaluate playground branch
+
+on:
+  push:
+    branches:
+      - 'playground/**'
+  workflow_dispatch:
+    inputs:
+      playground_ref:
+        description: 'Playground branch to evaluate (without refs/heads/)'
+        required: true
+        default: 'playground/local-model'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: eval-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main with full history
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch playground refs
+        shell: bash
+        run: git fetch --no-tags origin '+refs/heads/playground/*:refs/remotes/origin/playground/*'
+
+      - name: Resolve branch names and model slug
+        id: meta
+        shell: bash
+        run: |
+          REF="${{ github.event.inputs.playground_ref || github.ref_name }}"
+          if [[ "$REF" != playground/* ]]; then
+            echo "Expected a playground/* branch, got: $REF" >&2
+            exit 1
+          fi
+          SLUG="${REF#playground/}"
+          echo "playground_ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
+          echo "eval_branch=eval/$SLUG" >> "$GITHUB_OUTPUT"
+          echo "Playground: $REF -> eval/$SLUG"
+
+      - name: Verify HMAC attestation
+        id: attestation
+        env:
+          EVAL_SIGNING_KEY: ${{ secrets.EVAL_SIGNING_KEY }}
+          PLAYGROUND_REF: ${{ steps.meta.outputs.playground_ref }}
+        shell: bash
+        run: |
+          SHA="$(git rev-parse "origin/$PLAYGROUND_REF")"
+          echo "commit_sha=$SHA" >> "$GITHUB_OUTPUT"
+          if [ -z "$EVAL_SIGNING_KEY" ]; then
+            echo "status=not-configured" >> "$GITHUB_OUTPUT"
+            echo "EVAL_SIGNING_KEY secret is not set; skipping verification." >&2
+            exit 0
+          fi
+          if git cat-file -e "origin/$PLAYGROUND_REF:.eval-attestation.json" 2>/dev/null; then
+            git show "origin/$PLAYGROUND_REF:.eval-attestation.json" > /tmp/attestation.json
+          else
+            echo '{"commit_sha":"","hmac":""}' > /tmp/attestation.json
+          fi
+          EXPECTED="$(printf '%s' "$SHA" | openssl dgst -sha256 -hmac "$EVAL_SIGNING_KEY" -binary | od -An -tx1 | tr -d ' \n')"
+          RECORDED="$(python3 -c 'import json;print(json.load(open("/tmp/attestation.json")).get("hmac",""))')"
+          RECORDED_SHA="$(python3 -c 'import json;print(json.load(open("/tmp/attestation.json")).get("commit_sha",""))')"
+          if [ "$RECORDED_SHA" = "$SHA" ] && [ "$EXPECTED" = "$RECORDED" ]; then
+            echo "status=verified" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            echo "Attestation mismatch: refusing to mark branch as verified." >&2
+          fi
+
+      - name: Collect diff metrics and static checks
+        id: metrics
+        env:
+          PLAYGROUND_REF: ${{ steps.meta.outputs.playground_ref }}
+        shell: bash
+        run: |
+          set -o pipefail
+          BASE="$(git merge-base origin/main "origin/$PLAYGROUND_REF")"
+          git diff --stat "$BASE" "origin/$PLAYGROUND_REF" > /tmp/diffstat.txt
+          git diff "$BASE" "origin/$PLAYGROUND_REF" > /tmp/changes.patch
+          FILES="$(git diff --name-only "$BASE" "origin/$PLAYGROUND_REF" | wc -l | tr -d ' ')"
+          ADDED="$(git diff --numstat "$BASE" "origin/$PLAYGROUND_REF" | awk '{s+=$1} END{print s+0}')"
+          DELETED="$(git diff --numstat "$BASE" "origin/$PLAYGROUND_REF" | awk '{s+=$2} END{print s+0}')"
+          DOCS="$(git diff --name-only "$BASE" "origin/$PLAYGROUND_REF" | grep -E '^(README|AGENTS|docs/)' | wc -l | tr -d ' ')"
+          git diff --name-only "$BASE" "origin/$PLAYGROUND_REF" > /tmp/changed_files.txt
+
+          # Static-only inspection: never execute code from the playground branch.
+          rm -rf /tmp/playground
+          git worktree add --detach /tmp/playground "origin/$PLAYGROUND_REF" >/dev/null
+          BASH_FAIL=0
+          while IFS= read -r -d '' f; do
+            bash -n "$f" || BASH_FAIL=$((BASH_FAIL + 1))
+          done < <(find /tmp/playground/bin /tmp/playground/lib /tmp/playground/examples -type f \( -name '*.sh' -o -name quarry \) -print0)
+          bash -n /tmp/playground/bin/quarry || BASH_FAIL=$((BASH_FAIL + 1))
+
+          PY_FAIL=0
+          if ! python3 -m compileall -q /tmp/playground/python; then
+            PY_FAIL=1
+          fi
+          git worktree remove --force /tmp/playground
+
+          echo "files_changed=$FILES" >> "$GITHUB_OUTPUT"
+          echo "lines_added=$ADDED" >> "$GITHUB_OUTPUT"
+          echo "lines_deleted=$DELETED" >> "$GITHUB_OUTPUT"
+          echo "docs_updated=$DOCS" >> "$GITHUB_OUTPUT"
+          echo "bash_syntax=$([ "$BASH_FAIL" -eq 0 ] && echo pass || echo "fail ($BASH_FAIL)")" >> "$GITHUB_OUTPUT"
+          echo "python_syntax=$([ "$PY_FAIL" -eq 0 ] && echo pass || echo fail)" >> "$GITHUB_OUTPUT"
+          {
+            echo '{"files_changed":'"$FILES"',"lines_added":'"$ADDED"',"lines_deleted":'"$DELETED"','
+            echo '"docs_updated":'"$DOCS"',"bash_syntax_failures":'"$BASH_FAIL"',"python_compile_failed":'"$PY_FAIL"'}'
+          } > /tmp/metrics.json
+
+      - name: Build eval branch from main
+        env:
+          SLUG: ${{ steps.meta.outputs.slug }}
+          EVAL_BRANCH: ${{ steps.meta.outputs.eval_branch }}
+          PLAYGROUND_REF: ${{ steps.meta.outputs.playground_ref }}
+          COMMIT_SHA: ${{ steps.attestation.outputs.commit_sha }}
+          SIGNATURE_STATUS: ${{ steps.attestation.outputs.status }}
+          FILES_CHANGED: ${{ steps.metrics.outputs.files_changed }}
+          LINES_ADDED: ${{ steps.metrics.outputs.lines_added }}
+          LINES_DELETED: ${{ steps.metrics.outputs.lines_deleted }}
+          DOCS_UPDATED: ${{ steps.metrics.outputs.docs_updated }}
+          BASH_SYNTAX: ${{ steps.metrics.outputs.bash_syntax }}
+          PYTHON_SYNTAX: ${{ steps.metrics.outputs.python_syntax }}
+        shell: bash
+        run: |
+          git checkout -B "$EVAL_BRANCH" origin/main
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          subs = {
+              "{{MODEL_NAME}}": os.environ["SLUG"].split("-")[0],
+              "{{SPEC}}": "-".join(os.environ["SLUG"].split("-")[1:]) or "unspecified",
+              "{{PLAYGROUND_BRANCH}}": os.environ["PLAYGROUND_REF"],
+              "{{EVAL_BRANCH}}": os.environ["EVAL_BRANCH"],
+              "{{COMMIT_SHA}}": os.environ["COMMIT_SHA"],
+              "{{GENERATED_AT}}": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "{{SIGNATURE_STATUS}}": os.environ["SIGNATURE_STATUS"],
+              "{{FILES_CHANGED}}": os.environ["FILES_CHANGED"],
+              "{{LINES_ADDED}}": os.environ["LINES_ADDED"],
+              "{{LINES_DELETED}}": os.environ["LINES_DELETED"],
+              "{{DOCS_UPDATED}}": os.environ["DOCS_UPDATED"],
+              "{{BASH_SYNTAX}}": os.environ["BASH_SYNTAX"],
+              "{{PYTHON_SYNTAX}}": os.environ["PYTHON_SYNTAX"],
+              "{{DIFF_STAT}}": Path("/tmp/diffstat.txt").read_text().strip() or "(no diff)",
+              "{{CHANGED_FILES}}": "\n".join(
+                  "- `" + line.strip() + "`"
+                  for line in Path("/tmp/changed_files.txt").read_text().splitlines() if line.strip()
+              ) or "- none",
+          }
+          template = Path("docs/EVAL_REPORT_TEMPLATE.md").read_text()
+          for token, value in sorted(subs.items(), key=lambda kv: len(kv[0]), reverse=True):
+              template = template.replace(token, value)
+          out = Path("evaluation")
+          out.mkdir(exist_ok=True)
+          (out / "report.md").write_text(template)
+          (out / "diff.patch").write_text(Path("/tmp/changes.patch").read_text())
+          (out / "metrics.json").write_text(json.dumps({
+              "playground_branch": subs["{{PLAYGROUND_BRANCH}}"],
+              "eval_branch": subs["{{EVAL_BRANCH}}"],
+              "commit_sha": subs["{{COMMIT_SHA}}"],
+              "attestation": subs["{{SIGNATURE_STATUS}}"],
+              "files_changed": int(subs["{{FILES_CHANGED}}"]),
+              "lines_added": int(subs["{{LINES_ADDED}}"]),
+              "lines_deleted": int(subs["{{LINES_DELETED}}"]),
+              "docs_updated": int(subs["{{DOCS_UPDATED}}"]),
+              "bash_syntax": subs["{{BASH_SYNTAX}}"],
+              "python_syntax": subs["{{PYTHON_SYNTAX}}"],
+              "generated_at": subs["{{GENERATED_AT}}"],
+          }, indent=2, sort_keys=True) + "\n")
+          PY
+          cp /tmp/changes.patch evaluation/diff.patch
+          git add evaluation/report.md evaluation/metrics.json evaluation/diff.patch
+          git -c user.name="quarry-eval-bot" -c user.email="quarry-eval@users.noreply.github.com" \
+            commit -m "Evaluation report for $PLAYGROUND_REF" || true
+          git push --force origin "$EVAL_BRANCH"
+
+      - name: Open or update evaluation PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVAL_BRANCH: ${{ steps.meta.outputs.eval_branch }}
+          PLAYGROUND_REF: ${{ steps.meta.outputs.playground_ref }}
+          SIGNATURE_STATUS: ${{ steps.attestation.outputs.status }}
+        shell: bash
+        run: |
+          TITLE="Evaluation: $PLAYGROUND_REF (attestation: $SIGNATURE_STATUS)"
+          EXISTING="$(gh pr list --base main --head "$EVAL_BRANCH" --json number --jq '.[0].number // empty')"
+          if [ -z "$EXISTING" ]; then
+            gh pr create --base main --head "$EVAL_BRANCH" \
+              --title "$TITLE" --body-file evaluation/report.md
+          else
+            gh pr edit "$EXISTING" --title "$TITLE" --body-file evaluation/report.md
+          fi
